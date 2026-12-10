@@ -275,7 +275,7 @@ for (instance in instances) {
 rm (list = c("rundata", "df"))
 ```
 
-```{r solutions, fig.cap = "Emplazamiento de los centros de servicio y asignación de los clientes al centro más cercano.", fig.subcap=rep(instances, each=length(algorithms)), fig.col = length(algorithms), out.width=paste0(100/length(algorithms), "%")}
+```{r solutions, fig.cap = "Emplazamiento de los centros de servicio y asignación de los clientes al centro más cercano.", fig.subcap=rep(instances, each=length(algorithms)), fig.ncol = length(instances), out.width=paste0(100/length(instances), "%")}
 
 library(ggplot2)
 

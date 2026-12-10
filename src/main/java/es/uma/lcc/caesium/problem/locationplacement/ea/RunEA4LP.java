@@ -71,7 +71,7 @@ public class RunEA4LP {
 		System.out.println("Best placement found in run #" + bestRun + " (score = " + best + "):");
 		PrintWriter sol = new PrintWriter(args[0] + "-sol-" + args[1] + ".txt");
 		for (Coordinates c : bestSol) {
-			sol.println(c);
+			sol.println(c.x() + " " + c.y());
 		}
 		sol.close();
 		
