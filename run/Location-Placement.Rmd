@@ -1,0 +1,398 @@
+---
+title: "Emplazamiento de centros de servicio"
+author: "Carlos Cotta"
+date: "2026-12-10"
+output: 
+  bookdown::pdf_document2:
+    fig_caption: yes
+    toc: false    
+    extra_dependencies: ["subfig", "amssymb", "amsmath"]
+papersize: a4
+fontsize: 11pt
+geometry:
+  - top=1in
+  - bottom=1in
+  - left=1.5in
+  - right=1.5in
+params: 
+  instances: ["lp-3-100", "lp-10-1000"]
+  algorithms: ["numeric"]
+  maxevals: 100000
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE)
+```
+
+```{r data-preparation}
+library(rjson)
+
+# general parameters
+maxevals <- params$maxevals
+instances <- params$instances
+algorithms <- params$algorithms
+
+# samples a datafile at regular intervals (last observation carried forward)
+sampling <- function (rundata, s, maxevals) {
+  ev <- seq_len(floor(maxevals/s)) * s
+  k <- findInterval(ev, rundata$evals)
+  values <- rep(NA_real_, length(ev))
+  values[k > 0] <- rundata$data[k[k > 0]]
+  cbind(ev, values)
+}
+
+# standard error of the mean
+stderror <- function(x) {
+  x <- x[is.finite(x)]
+  if (length(x) < 2) return(0)
+  sd(x)/sqrt(length(x))
+}
+
+# reduces a list of matrices to a single matrix using 
+# some aggregation function
+statmat <- function(lst, fnc) {        
+  n <- length(lst) 	   
+  rc <- dim(lst[[1]]) 	   
+  ar1 <- array(unlist(lst), c(rc, n)) 
+  mat <- apply(ar1, c(1, 2), fnc)
+  colnames(mat)=c("evals", "best", "current", "mean", "diversity")
+  return(mat)
+}
+
+# prepares the results of a single island in a format amenable for further
+# processing
+process_rundata <- function (rundata) {
+  s <- 100
+  df <- data.frame("evals" = rundata$isols$evals, "data" = rundata$isols$fitness)
+  mat1 <- sampling(df, s, maxevals)
+  df <- data.frame("evals" = rundata$idata$evals, "data" = rundata$idata$best)
+  mat2 <- sampling(df, s, maxevals)
+  mat1 <- cbind(mat1, mat2[,2])
+  df <- data.frame("evals" = rundata$idata$evals, "data" = rundata$idata$mean)
+  mat2 <- sampling(df, s, maxevals)
+  mat1 <- cbind(mat1, mat2[,2])
+  df <- data.frame("evals" = rundata$idata$evals, "data" = rundata$idata$diversity)
+  mat2 <- sampling(df, s, maxevals)
+  mat1 <- cbind(mat1, mat2[,2])
+  colnames(mat1) <- c("evals", "best", "current", "mean", "diversity")  
+  return (mat1)
+}
+
+# processes a batch of data files (one per run)
+# computes the mean and standard error of each column
+process_runbatch <- function (data) {
+  stats <- list()
+  numislands <- length(data[[1]]$rundata)
+  numruns <- length(data)
+  for (i in seq(1, numruns)) {
+    # compute the global EA state at each moment
+    runmat <- process_rundata(data[[i]]$rundata[[1]])
+    if (i == 1) {
+      resbestall <- data.frame("evals" = runmat[,"evals"])
+    }
+    if (numislands>1) {
+      for (j in seq(2, numislands)) {
+        mat <- process_rundata(data[[i]]$rundata[[j]])
+        runmat[,"current"] <- pmin(runmat[,"current"], mat[,"current"], na.rm=TRUE)
+        runmat[,"best"] <- pmin(runmat[,"best"], mat[,"best"], na.rm=TRUE)
+        runmat[,"mean"] <- runmat[,"mean"] + mat[,"mean"]
+        runmat[,"diversity"] <- runmat[,"diversity"] + mat[,"diversity"]
+      }
+      runmat[,"mean"] <- runmat[,"mean"]/numislands
+      runmat[,"diversity"] <- runmat[,"diversity"]/numislands
+    }
+    stats[[i]] <- runmat
+    resbestall[sprintf("run%d",i)] <- runmat[,"best"]
+  }
+  resmean <- as.data.frame(statmat(stats, function(x) mean(x, na.rm=TRUE)))
+  resse <- as.data.frame(statmat(stats, stderror))
+  return (list("mean"=resmean, "se"=resse, "all" = resbestall))
+}
+
+get_solutions <- function (data) {
+  numruns <- length(data)
+  numvar <- length(data[[1]]$rundata[[1]]$isols$genome[[1]])
+  table_solutions <- data.frame(matrix(ncol=numvar+2, nrow=numruns))
+  colnames(table_solutions) <- c("evals", "fitness", paste("V", 1:numvar, sep=""))
+  
+  for (i in seq_len(numruns)) {
+    best <- Inf
+    for (island in data[[i]]$rundata) {
+      sols <- island$isols
+      eligible <- which(sols$evals <= maxevals)
+      if (!length(eligible)) next
+      rowi <- eligible[which.min(sols$fitness[eligible])]
+      if (sols$fitness[rowi] < best) {
+        best <- sols$fitness[rowi]
+        table_solutions[i, ] <- c(sols$evals[rowi], best,
+                                    unlist(sols$genome[[rowi]]))
+      }
+    }
+    if (!is.finite(best)) stop("No solution within evaluation budget in run ", i)
+  }
+  return(table_solutions)
+}
+
+# Reads a whitespace-separated file with two coordinate columns.
+read.coordinates <- function(filename, skip=0) {
+  xy <- read.table(filename, header=FALSE, skip=skip)
+  if (ncol(xy) != 2 || !all(vapply(xy, is.numeric, logical(1))) ||
+      !all(is.finite(as.matrix(xy)))) {
+    stop("Invalid coordinates in ", filename)
+  }
+  names(xy) <- c("x", "y")
+  xy
+}
+
+read.instance <- function(filename) {
+  ncenters <- scan(filename, nlines=1, quiet=TRUE)
+  if (length(ncenters) != 1 || !is.finite(ncenters) ||
+      ncenters < 1 || ncenters != floor(ncenters)) {
+    stop("Invalid number of service centers in ", filename)
+  }
+
+  clients <- read.table(filename, header=FALSE, skip=1)
+
+  if (!ncol(clients) %in% c(2, 3) || nrow(clients) == 0 ||
+      !all(vapply(clients, is.numeric, logical(1))) ||
+      !all(is.finite(as.matrix(clients)))) {
+    stop("Invalid client data in ", filename)
+  }
+
+  names(clients) <- if (ncol(clients) == 3)
+    c("weight", "x", "y")
+  else
+    c("x", "y")
+
+  list(ncenters=ncenters, clients=clients)
+}
+
+num_algorithms <- length(algorithms)
+num_instances <- length(instances)
+data_list <- list()
+i <- 1
+data_instance_list <- NULL
+for (instance in instances) {
+  #reads the data file in instance
+  data_instance <- read.instance(paste0(instance, ".dat"))
+  data_instance_list <- append(data_instance_list, list(data_instance))
+  
+  names(data_instance_list)[length(data_instance_list)] <- instance
+  for (alg in algorithms) {
+    json_data <- fromJSON(file = paste(alg, "-stats-", instance, ".json", sep=""))
+    data_list[[i]] <- list("rundata" = process_runbatch(json_data),
+                           "sols" = get_solutions(json_data),
+                           "centers" = read.coordinates(paste0(alg, "-sol-", instance, ".txt")))
+    i <- i + 1
+  }
+}
+names(data_instance_list) <- instances
+data_processed <- matrix(data = data_list, ncol = num_instances,
+                         dimnames = list(algorithms, instances))
+rm(list=c("data_list", "json_data", "data_instance"))
+```
+
+# Resultados
+
+```{r fitness-evol, fig.cap = "Evolución de fitness promediada sobre todas las ejecuciones. ", fig.subcap=instances, out.width=paste0(100/length(instances), "%")}
+
+library(ggplot2)
+library(scales)
+
+
+
+for (instance in instances) {
+  alg <- algorithms[1]
+  numrows <- dim(data_processed[[alg, instance]][["rundata"]]$mean)[1]
+  df <- data.frame(matrix(ncol=4, nrow=num_algorithms*numrows))
+  colnames(df) <- c("evals", "best", "se", "alg")
+  i <- 0
+  for (alg in algorithms) {
+    rundata <- data_processed[[alg, instance]][["rundata"]]
+    df[["evals"]][(i*numrows+1):((i+1)*numrows)] <- rundata[["mean"]]$evals
+    df[["best"]][(i*numrows+1):((i+1)*numrows)] <- rundata[["mean"]]$best
+    df[["se"]][(i*numrows+1):((i+1)*numrows)] <- rundata[["se"]]$best
+    df[["alg"]][(i*numrows+1):((i+1)*numrows)] <- alg
+    i <- i + 1;
+  }
+    
+  show(ggplot(data=df, aes(x=evals, color = alg, group = alg)) + 
+      geom_line(aes(y=best)) +
+      geom_ribbon(aes(ymin=best-se, ymax=best+se), fill='black', alpha=0.2, colour=NA) +
+      xlab("number of evaluations") +
+      ylab("fitness") +
+      (if (all(df$best - df$se > 0, na.rm=TRUE)) scale_y_log10() else scale_y_continuous()) +
+      ggtitle(instance) +
+      theme_bw() + 
+      labs(color = "") + 
+      theme(aspect.ratio=1, legend.position = c(.65, .95),
+            legend.justification = c(0, 1), 
+            legend.box.margin=margin(c(5,5,5,5)),
+            legend.background = element_rect(fill='transparent')))
+
+}
+
+rm (list = c("rundata", "df"))
+```
+
+```{r diversity-evol, fig.cap = "Evolución de la diversidad promediada sobre todas las ejecuciones", fig.subcap=instances, out.width=paste0(100/length(instances), "%")}
+
+library(ggplot2)
+library(scales)
+
+
+
+for (instance in instances) {
+  alg <- algorithms[1]
+  numrows <- dim(data_processed[[alg, instance]][["rundata"]]$mean)[1]
+  df <- data.frame(matrix(ncol=4, nrow=num_algorithms*numrows))
+  colnames(df) <- c("evals", "best", "se", "alg")
+  i <- 0
+  for (alg in algorithms) {
+    rundata <- data_processed[[alg, instance]][["rundata"]]
+    df[["evals"]][(i*numrows+1):((i+1)*numrows)] <- rundata[["mean"]]$evals
+    df[["best"]][(i*numrows+1):((i+1)*numrows)] <- rundata[["mean"]]$diversity
+    df[["se"]][(i*numrows+1):((i+1)*numrows)] <- rundata[["se"]]$diversity
+    df[["alg"]][(i*numrows+1):((i+1)*numrows)] <- alg
+    i <- i + 1;
+  }
+    
+  show(ggplot(data=df, aes(x=evals, color = alg, group = alg)) + 
+      geom_line(aes(y=best)) +
+      geom_ribbon(aes(ymin=best-se, ymax=best+se), fill='black', alpha=0.2, colour=NA) +
+      xlab("number of evaluations") +
+      ylab("diversity") +
+      ggtitle(instance) +
+      theme_bw() + 
+      labs(color = "") + 
+      theme(aspect.ratio=1, legend.position = c(.65, 0.5),
+            legend.justification = c(0, 1), 
+            legend.box.margin=margin(c(5,5,5,5)),
+            legend.background = element_rect(fill='transparent')))
+
+}
+
+rm (list = c("rundata", "df"))
+```
+
+```{r solutions, fig.cap = "Emplazamiento de los centros de servicio y asignación de los clientes al centro más cercano.", fig.subcap=rep(instances, each=length(algorithms)), fig.col = length(algorithms), out.width=paste0(100/length(algorithms), "%")}
+
+library(ggplot2)
+
+for (instance in instances) {
+  clients <- data_instance_list[[instance]]$clients
+  for (alg in algorithms) {
+    centers <- data_processed[[alg, instance]]$centers
+    if (nrow(centers) != data_instance_list[[instance]]$ncenters) {
+      stop("Wrong number of service centers for ", alg, " / ", instance)
+    }
+
+    # Squared Euclidean distances: one row per client, one column per center.
+    distances <- outer(clients$x, centers$x, "-")^2 +
+                 outer(clients$y, centers$y, "-")^2
+    nearest <- max.col(-distances, ties.method="first")
+    links <- transform(clients, xend=centers$x[nearest],
+                                 yend=centers$y[nearest])
+
+    show(ggplot() +
+      geom_segment(data=links, aes(x=x, y=y, xend=xend, yend=yend),
+                   colour="grey65", linewidth=0.35) +
+      geom_point(data=clients, aes(x=x, y=y, shape="Cliente"), size=2) +
+      geom_point(data=centers, aes(x=x, y=y, shape="Centro de servicio"),
+                 size=4) +
+      scale_shape_manual(name=NULL, values=c("Cliente"=1, "Centro de servicio"=15),
+                         breaks=c("Cliente", "Centro de servicio")) +
+      coord_equal() +
+      labs(x="x", y="y", title=paste(instance, alg, sep=" - ")) +
+      theme_bw() + theme(legend.position="bottom"))
+  }
+}
+
+```
+
+```{r fitness}
+
+getPval <- function(instance, alg1, alg2) {
+  v1 <- data_processed[[alg1, instance]][["sols"]]$fitness
+  v2 <- data_processed[[alg2, instance]][["sols"]]$fitness
+  if (alg1 == alg2) return(1)
+  s <- wilcox.test(v1, v2, alternative = "two.sided")
+  if (is.na(s$p.value)) {
+    s$p.value <- 1
+  }
+  
+  return(s$p.value)
+}
+
+getSymbol <- function (alg, instance) {
+  if (alg == bestalg[[instance]])
+    return ("$\\star$")
+  pval <- table_significance[instance, alg]
+  if (pval>0.05)
+    return ("$\\phantom{\\bullet}$")
+  else 
+    return ("$\\bullet$")
+
+}
+
+table_significance <- data.frame(matrix(nrow=num_instances, ncol=num_algorithms))
+colnames(table_significance) <- algorithms
+rownames(table_significance) <- instances
+
+bestalg <- data.frame(matrix(nrow=1, ncol=num_instances))
+colnames(bestalg) <- instances
+
+for (instance in instances) {
+  best <- Inf
+  for (alg in algorithms) {
+    val <- mean(data_processed[[alg, instance]][["sols"]]$fitness)
+    if (val < best) {
+      best <- val
+      bestalg[instance] <- alg
+    }
+  }
+  for (alg in algorithms) {
+    table_significance[instance, alg] <- getPval(instance, alg, bestalg[[instance]])
+  }
+}
+
+library(kableExtra)
+library(magrittr)
+
+#number of digits
+prec <- 3
+
+table_fitness <- data.frame(matrix(nrow=num_instances, ncol=4*num_algorithms))
+colnames(table_fitness) <- apply(expand.grid(c("best", "median", "mean", "stat"), algorithms), 
+                                 1, paste, collapse = ".")
+rownames(table_fitness) <- instances
+first_header <- c(1, rep(4, num_algorithms))
+names(first_header) <- c(" ", algorithms)
+second_header <- rep(1, 1 + num_algorithms * 4)
+names(second_header) <- c("instancia", rep(c("$x^*$", "$\\tilde{x}$", 
+                                            "$\\bar{x} \\pm \\sigma_{\\bar{x}}$", " "), num_algorithms))
+for (alg in algorithms) {
+  for (instance in instances) {
+    data_solutions <- data_processed[[alg, instance]][["sols"]]
+    table_fitness[instance, paste("best", alg, sep=".")] <- 
+      round(min(data_solutions[, "fitness"]), prec)
+    table_fitness[instance, paste("median", alg, sep=".")] <- 
+      round(median(data_solutions[, "fitness"]),prec)
+    table_fitness[instance, paste("mean", alg, sep=".")] <- paste(round(mean(data_solutions[, "fitness"]), prec), "$\\pm$", round(stderror(data_solutions[, "fitness"]), prec))
+    table_fitness[instance, paste("stat", alg, sep=".")] <- getSymbol(alg, instance)
+  }
+}
+
+rm (data_solutions)
+
+
+
+table_fitness %>%
+  kbl(escape = FALSE,
+      booktabs = T, 
+      caption = "Resultados de los algoritmos. Cada columna muestra el mejor valor encontrado ($x^*$), la mediana ($\\tilde{x}$), la media ($\\bar{x}$) y el error estándar de la media ($\\sigma_{\\bar{x}}$). Una estrella $\\star$ marca al mejor algoritmo en cada instancia, y un símbolo $\\bullet$ indica que los resultados son estadísticamente significativos con $\\alpha=0.05$",
+      col.names=names(second_header)) %>%
+kable_styling(full_width = F, latex_options="scale_down") %>%
+add_header_above(first_header) #c(" "=1, "ea" = 3)
+
+```
